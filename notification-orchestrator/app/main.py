@@ -7,7 +7,9 @@ import asyncio
 from app.config import settings
 from app.models import NotificationRequest, NotificationResponse, ChannelStatus
 from app.idempotency import LRUCache
-from app.kafka_producer import KafkaProducerWrapper
+# from app.kafka_producer import KafkaProducerWrapper
+from app.queue.redis_queue import RedisQueue
+
 from app.template_client import render_template
 
 # Setup logging
@@ -20,7 +22,9 @@ app = FastAPI(title="Notification Business Processor", version="0.1.0")
 id_cache = LRUCache(capacity=settings.IDENTITY_CACHE_SIZE)
 
 # Kafka wrapper singleton
-kafka_producer = KafkaProducerWrapper(settings.KAFKA_BROKERS)
+# kafka_producer = KafkaProducerWrapper(settings.KAFKA_BROKERS)
+redis_queue = RedisQueue(settings.REDIS_URL)
+
 
 @app.on_event("startup")
 async def startup_event():
@@ -29,7 +33,7 @@ async def startup_event():
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    await kafka_producer.stop()
+    await redis_queue.close()
     logger.info("Notification orchestrator shutting down")
 
 def parse_channels_header(channel_header: Optional[str]) -> List[str]:
@@ -93,12 +97,22 @@ async def create_notification(
                 logger.exception("Template service failed", extra=ch_ctx)
                 return ChannelStatus(channel=ch, topic="", enqueued=False, error=str(e))
 
-            # Determine topic: event_code:channel -> lookup in settings.KAFKA_TOPICS
-            topic_key = f"{payload.event_code}:{ch}"
-            topic = settings.KAFKA_TOPICS.get(topic_key) if isinstance(settings.KAFKA_TOPICS, dict) else None
-            if not topic:
-                # default fallback
-                topic = f"{ch}.{payload.event_code}"
+            # # Determine topic: event_code:channel -> lookup in settings.KAFKA_TOPICS
+            # topic_key = f"{payload.event_code}:{ch}"
+            # topic = settings.KAFKA_TOPICS.get(topic_key) if isinstance(settings.KAFKA_TOPICS, dict) else None
+            # if not topic:
+            #     # default fallback
+            #     topic = f"{ch}.{payload.event_code}"
+
+
+            queue_key = f"{payload.event_code}:{ch}"
+            queue_name = settings.QUEUE_STREAMS.get(queue_key)
+
+            if not queue_name:
+                queue_name = f"queue:{ch}:{payload.event_code}"
+
+
+
             # Build payload
             outgoing = {
                 "correlation_id": correlation_id,
@@ -109,16 +123,16 @@ async def create_notification(
                 "body": tmpl_resp.body,
                 "metadata": ch_req.metadata or {}
             }
-            # publish to kafka
-            try:
-                # key could be recipient bytes for partitioning
-                key = (ch_req.recipient or "").encode("utf-8")
-                await kafka_producer.publish(topic, key=key, payload=outgoing)
-            except Exception as e:
-                logger.exception("Kafka publish failed", extra=ch_ctx)
-                return ChannelStatus(channel=ch, topic=topic, enqueued=False, error=str(e))
 
-            return ChannelStatus(channel=ch, topic=topic, enqueued=True)
+            # THEN enqueue
+            try:
+                await redis_queue.enqueue(queue_name, outgoing)
+            except Exception as e:
+                logger.exception("Redis enqueue failed", extra=ch_ctx)
+                return ChannelStatus(channel=ch, topic=queue_name, enqueued=False, error=str(e))
+
+
+            return ChannelStatus(channel=ch, topic=queue_name, enqueued=True)
 
     tasks = [asyncio.create_task(process_channel(ch)) for ch in requested_channels]
     channel_statuses = await asyncio.gather(*tasks)
