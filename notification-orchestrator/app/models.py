@@ -37,3 +37,8 @@ except Exception:
         correlation_id: str
         event_code: str
         statuses: List[ChannelStatus]
+
+    class APIResponse(BaseModel):
+        status: int  # 0 = success, 1 = failure
+        error: Optional[str] = None
+
